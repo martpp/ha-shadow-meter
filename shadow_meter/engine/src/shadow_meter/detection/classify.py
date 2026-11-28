@@ -55,6 +55,7 @@ def _scores(f: dict[str, float]) -> dict[str, float]:
     dur = f.get("duration_min", math.nan)
     per_day = f.get("cycles_per_day", math.nan)
     uniform = f.get("hour_uniformity", 0.0)
+    duty = f.get("duty", math.nan)
     dur_spread = f.get("duration_spread", math.inf)
     q = f.get("q_ratio", math.nan)
     known = math.isfinite(q)
@@ -70,7 +71,11 @@ def _scores(f: dict[str, float]) -> dict[str, float]:
         # equal run times make a compressor likely; varying ones lower the score but do not rule it out
         # (a fridge runs longer in summer and after a defrost)
         * (0.1 + 0.9 * _ramp(dur_spread, 0.9, 0.4))
-        * (0.05 + 0.95 * motor),
+        * (0.05 + 0.95 * motor)
+        # a compressor runs a good part of the day: ~20 % in winter to ~60 % in summer. Runs that add up
+        # to 1-3 % of the time are another device or the same compressor's steps paired with foreign
+        # ones; without a duty cycle (older data) nothing changes
+        * (band(duty, 0.12, 0.8, 0.3) if math.isfinite(duty) else 1.0),
         # heating element: >= 800 W, minutes to an hour, used at certain times of the day
         "heating": band(p, 800, 6000, 0.15) * band(dur, 0.5, 60, 0.6) * (0.05 + 0.95 * resistive),
         # baseline so that weak matches end up as "unknown"

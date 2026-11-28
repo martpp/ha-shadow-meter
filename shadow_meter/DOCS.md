@@ -7,7 +7,9 @@ but a single-phase meter works too.
 ## How it works
 
 1. **Steps.** Every time a device switches, the power of its phase jumps. Shadow Meter finds these steps
-   (ignoring single spikes) after subtracting the devices you already measure with smart plugs.
+   (ignoring single spikes) after subtracting the devices you already measure with smart plugs. Many
+   plugs report a little later than the whole-home meter; a step that a plug on the same phase matches
+   within 90 s is such an echo and is ignored.
 2. **Cycles.** A switch-on step and the matching switch-off step form a cycle: "~37 W for 20 minutes".
 3. **Candidates.** Similar cycles on the same phase are grouped. A group that runs 20 times a day at any
    hour with 30-250 W looks like a fridge; one with 2 kW for a few minutes at meal times looks like a kettle
@@ -16,7 +18,8 @@ but a single-phase meter works too.
    much evidence there is, and how consistent the power is. The type is judged over about two weeks of
    data, so a noisy week does not make a fridge disappear; a new device needs a few days to settle.
    Small groups that are probably fragments of a stronger device of the same type are linked to it and
-   only shown with "show uncertain". The graph on a card shows the confidence over the whole analysis.
+   only shown with "show uncertain". So are heating elements that run in the same sessions on the same
+   phase (the plates and power levels of a hob): they are shown as one appliance. The graph on a card shows the confidence over the whole analysis.
 4. **Context.** Home Assistant knows when your lights are switched. If the power steps by the same amount
    every time a light switches on its own, that is the power of the light.
 5. **Reactive power (optional).** If your meter also reports the power factor of each phase (Shelly 3EM,

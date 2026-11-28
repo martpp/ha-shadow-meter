@@ -4,6 +4,28 @@ All notable changes to this app are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this app uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-11-28
+
+Measured on 60 days of a test household (3 phases, 15 sub-meters, power factor): the visible
+candidates went from 25 to 10, the heating elements from 18 to 7 and the fridges from 10 to 3, while the
+real fridge stayed the same. Analyse the history again (Settings) to apply this to existing results.
+
+### Fixed
+- **Sub-meters that report late no longer leave fake heating elements.** Many smart plugs report 10-60 s
+  after the whole-home meter. Each time their device switched, the residual jumped by its power for
+  that time: an airfryer or toaster left hundreds of 1-2 minute "heating elements". A residual step is
+  now ignored when a sub-meter on the same phase changes by about the same amount (±25 %) within
+  90 s; steps are released for pairing with that delay. Phases without sub-meters are unchanged.
+- **Fewer false fridges:** a fridge candidate needs a duty cycle (share of the time it runs) of about
+  12-80 %. A compressor runs ~20 % in winter to ~60 % in summer; candidates whose runs added up to 1-3 %
+  of the day were other devices or mis-paired steps.
+
+### Changed
+- **Heating elements of one appliance are shown as one candidate.** The plates and power levels of a
+  hob each form a candidate of their own power. Candidates on the same phase that run in the same
+  sessions (at least 40 % of the cycles within 15 minutes of each other) are linked to the one with the
+  most cycles, like the fragments of a fridge. A kettle that is mostly used on its own stays separate.
+
 ## [0.3.2] - 2026-11-05
 
 ### Added

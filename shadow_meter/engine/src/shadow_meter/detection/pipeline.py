@@ -11,6 +11,8 @@ its switch-on step (see `reactive.py`); without one everything works on the real
 
 from __future__ import annotations
 
+import bisect
+import itertools
 import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -25,12 +27,16 @@ from .clusters import ClusterSet
 from .context import ContextMatcher
 from .cycles import CyclePairer
 from .grid import CarryForwardGrid
+from .lag import LagFilter
 from .reactive import ReactiveTracker, reactive_power
 from .steps import StepDetector
 
 STEP_S = 5.0
 FRAGMENTING = {"refrigerator"}  # types whose fragments are linked to the dominant candidate
 TYPE_TAU_S = 14 * 86400.0  # time constant of the smoothed type probabilities (data time)
+# heating candidates whose cycles are mostly this close to each other are one appliance (see _link_sessions)
+SESSION_S = 15 * 60.0
+SESSION_SHARE = 0.4
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +59,7 @@ class Detector:
         self.steps = {p.phase: StepDetector(p.phase, STEP_S, min_w=min_step_w) for p in phases}
         self.pairers = {p.phase: CyclePairer(p.phase) for p in phases}
         self.reactive = {p.phase: ReactiveTracker(STEP_S) for p in phases if p.power_factor}
+        self.lag = {p.phase: LagFilter(STEP_S) for p in phases if p.submeters}
         self.clusters = ClusterSet(tz=tz)
         self.context = ContextMatcher()
         self.processed_until = -math.inf
@@ -80,24 +87,16 @@ class Detector:
         for c in sorted(changes, key=lambda c: c.ts):
             if start <= c.ts < end:
                 self.context.add_change(c)
-        for phase, cfg in self.phases.items():
-            mains = self.grids[cfg.mains].fill(samples.get(cfg.mains, ()), start, end)
-            residual = mains
-            for sub in cfg.submeters:
-                sub_values = self.grids[sub].fill(samples.get(sub, ()), start, end)
-                residual = residual - np.nan_to_num(sub_values)  # unknown sub-meter -> assume 0 W
-            phase_steps = self.steps[phase].feed(residual, start)
-            tracker = self.reactive.get(phase)
-            if tracker is not None and cfg.power_factor:
-                pf = self.grids[cfg.power_factor].fill(samples.get(cfg.power_factor, ()), start, end)
-                tracker.add(math.floor(start / STEP_S) * STEP_S, residual, reactive_power(mains, pf))
-                for step in phase_steps:
-                    tracker.watch(step)
-                tracker.resolve()  # before pairing: a cycle takes the value of its switch-on step
+        to_pair: list[Step] = []
+        for cfg in self.phases.values():
+            phase_steps, pairable = self._phase_steps(cfg, samples, start, end)
             new_steps.extend(phase_steps)
+            to_pair.extend(pairable)
         new_steps.sort(key=lambda s: s.ts)
         for step in new_steps:
             self.context.add_step(step)
+        to_pair.sort(key=lambda s: s.ts)
+        for step in to_pair:
             cycle = self.pairers[step.phase].feed(step)
             if cycle is not None:
                 tracker = self.reactive.get(cycle.phase)
@@ -111,6 +110,34 @@ class Detector:
         self.context.flush(end)
         self.processed_until = end
         return new_steps
+
+    def _phase_steps(
+        self, cfg: PhaseConfig, samples: Mapping[str, Sequence[Sample]], start: float, end: float
+    ) -> tuple[list[Step], list[Step]]:
+        """Steps of one phase's residual in [start, end), and the steps that are ready to be paired.
+
+        With sub-meters the second list leaves out echoes of late sub-meter reports and releases the
+        other steps with a delay (see `lag.py`); without, both lists are the same."""
+        mains = self.grids[cfg.mains].fill(samples.get(cfg.mains, ()), start, end)
+        residual = mains
+        sub_values = []
+        for sub in cfg.submeters:
+            sub_values.append(self.grids[sub].fill(samples.get(sub, ()), start, end))
+            residual = residual - np.nan_to_num(sub_values[-1])  # unknown sub-meter -> assume 0 W
+        steps = self.steps[cfg.phase].feed(residual, start)
+        tracker = self.reactive.get(cfg.phase)
+        if tracker is not None and cfg.power_factor:
+            pf = self.grids[cfg.power_factor].fill(samples.get(cfg.power_factor, ()), start, end)
+            tracker.add(start, residual, reactive_power(mains, pf))
+            for step in steps:
+                tracker.watch(step)
+            tracker.resolve()  # before pairing: a cycle takes the value of its switch-on step
+        lag = self.lag.get(cfg.phase)
+        if lag is None:
+            return steps, steps
+        pairable = lag.add(start, sub_values)
+        lag.feed(steps)
+        return steps, pairable + lag.release()
 
     def maintain(self, keep: Collection[str] = ()) -> list[tuple[str, str]]:
         """Housekeeping: merge clusters of one device, forget noise. Returns merged ids (kept, removed).
@@ -174,6 +201,9 @@ class Detector:
                 }
             )
         _link_explained(out)
+        _link_sessions(
+            out, {f"cluster:{k}": [c.start_ts for c in cl.recent] for k, cl in self.clusters.clusters.items()}
+        )
         out.sort(key=lambda c: c["confidence"], reverse=True)
         return out
 
@@ -196,6 +226,55 @@ class Detector:
         self.processed_until = float(d.get("processed_until", -math.inf))
         self.step_count = int(d.get("step_count", 0))
         self.cycle_count = int(d.get("cycle_count", 0))
+
+
+def _near_share(ts: Sequence[float], other: Sequence[float], window_s: float) -> float:
+    """Share of the times `ts` with a time of `other` (sorted) at most window_s away."""
+    if not ts or not other:
+        return 0.0
+    hits = 0
+    for t in ts:
+        i = bisect.bisect_left(other, t - window_s)
+        hits += i < len(other) and other[i] <= t + window_s
+    return hits / len(ts)
+
+
+def _link_sessions(cands: list[dict[str, Any]], starts: Mapping[str, Sequence[float]]) -> None:
+    """Link heating candidates of one appliance: they run in the same sessions on the same phase.
+
+    The plates and power levels of a hob, or the heater of an oven at several settings, each give a
+    candidate of their own power. They are used together: a cycle of one is mostly within SESSION_S of a
+    cycle of another. Groups are merged step by step (starting with one group per candidate): two groups
+    on the same phase become one when at least SESSION_SHARE of the cycles of the group with fewer
+    cycles are that close to the other group's cycles (in a test household 25-65 % between the parts of
+    one hob, about 20 % for a kettle next to them). Every group is shown as its candidate with the most
+    cycles, the others are explained by it. A kettle that is mostly used on its own stays a candidate of
+    its own.
+    """
+    heat = sorted(
+        (
+            c
+            for c in cands
+            if c["source"] == "pattern" and c["type"] == "heating" and c["explained_by"] is None
+        ),
+        key=lambda c: -c["features"].get("count", 0.0),
+    )
+    # groups in the order of their largest member: (phase, member ids, sorted cycle start times)
+    groups = [(c["phase"], [c["id"]], sorted(starts.get(c["id"], ()))) for c in heat]
+    merged = True
+    while merged:
+        merged = False
+        for i, j in itertools.combinations(range(len(groups)), 2):
+            (pa, ida, ta), (pb, idb, tb) = groups[i], groups[j]
+            small, large = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+            if pa == pb and _near_share(small, large, SESSION_S) >= SESSION_SHARE:
+                groups[i] = (pa, ida + idb, sorted(ta + tb))
+                del groups[j]
+                merged = True
+                break
+    for _, ids, _ in groups:
+        for cid in ids[1:]:  # ids[0] is the member with the most cycles
+            next(c for c in heat if c["id"] == cid)["explained_by"] = ids[0]
 
 
 def _optional(entity_id: str | None) -> tuple[str, ...]:

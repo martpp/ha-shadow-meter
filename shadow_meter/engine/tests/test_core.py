@@ -136,6 +136,21 @@ class TestClassify:
         # same numbers, but the run time is all over the place: random pairs of steps, not a compressor
         assert classify({**f, "duration_spread": 0.9}).type != "refrigerator"
 
+    def test_fridge_needs_a_duty_cycle(self) -> None:
+        """Runs that add up to 1-3 % of the day are not a compressor (a fridge runs ~20-60 %)."""
+        f = {
+            "power_w": 50,
+            "duration_min": 7,
+            "cycles_per_day": 7,
+            "hour_uniformity": 0.87,
+            "count": 500,
+            "power_spread": 0.15,
+            "duration_spread": 0.5,
+        }
+        assert classify({**f, "duty": 0.35}).type == "refrigerator"
+        assert classify({**f, "duty": 0.02}).type != "refrigerator"
+        assert classify(f).type == "refrigerator"  # no duty cycle known: unchanged
+
     def test_kettle_like(self) -> None:
         f = {
             "power_w": 2200,
